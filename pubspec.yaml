@@ -106,6 +106,8 @@ dependencies:
       ref: 994465d9bfca3f39d0b41199d16e7fd93fe97881
       path: ./libs/universal/media_kit_libs_video
   macos_secure_bookmarks: ^0.2.1
+  retry: ^3.1.2
+  async: ^2.13.1
 
 dependency_overrides:
   media_kit_libs_linux:

@@ -146,7 +146,9 @@ class _DownloadPageState extends State<DownloadPage> {
       case DownloadStatus.pending:
         return '排队中';
       case DownloadStatus.resolving:
-        return '正在解析视频源';
+        return episode.errorMessage.isNotEmpty
+            ? '正在解析视频源 · ${episode.errorMessage}'
+            : '正在解析视频源';
       default:
         return '';
     }

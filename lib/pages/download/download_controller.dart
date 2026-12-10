@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:kazumi/modules/download/download_module.dart';
 import 'package:kazumi/modules/danmaku/danmaku_module.dart';
+import 'package:kazumi/pages/download/resolve_scheduling.dart';
 import 'package:kazumi/plugins/plugins.dart';
 import 'package:kazumi/plugins/plugins_controller.dart';
 import 'package:kazumi/repositories/download_repository.dart';
@@ -40,6 +41,8 @@ abstract class _DownloadController with Store {
 
   final List<_ResolveRequest> _resolveQueue = [];
   final Map<String, VideoSourceResolverLease> _activeResolveLeases = {};
+  static const _resolveRetryPolicies = ResolveRetryPolicies();
+  Timer? _resolveWakeup;
   bool _isBackgroundServiceInitialized = false;
 
   Future<void> init() async {
@@ -527,24 +530,91 @@ abstract class _DownloadController with Store {
       GStorage.getSetting(SettingsKeys.downloadParallelEpisodes),
     );
 
-    var index = 0;
-    while (index < _resolveQueue.length) {
+    while (true) {
+      final now = DateTime.now();
+      final index = pickNextResolve<_ResolveRequest>(
+        _resolveQueue,
+        now: now,
+        notBefore: (request) => request.notBefore,
+        isHead: _isHeadRequest,
+        isBlocked: (request) =>
+            _activeResolveLeases.containsKey(
+                _resolveTaskKey(request.recordKey, request.episodeNumber)) ||
+            // 首集在等待重试时，同一部番的其他集不能抢走名额。
+            (!_isHeadRequest(request) &&
+                _isHeadWaiting(request.recordKey, now)),
+      );
+      if (index == null) break;
+
       final request = _resolveQueue[index];
       final key = _resolveTaskKey(request.recordKey, request.episodeNumber);
-
-      if (_activeResolveLeases.containsKey(key)) {
-        index++;
-        continue;
-      }
-
       final lease = _resolverPool.tryAcquire(key);
-      if (lease == null) return;
+      if (lease == null) break;
 
       _resolveQueue.removeAt(index);
       _activeResolveLeases[key] = lease;
       unawaited(_resolveAndEnqueue(request, lease));
     }
+    _scheduleResolveWakeup();
   }
+
+  /// 同一部番里编号最小、仍在进行中的那一集是首集：失败后原地重试、优先下载。
+  bool _isHeadRequest(_ResolveRequest request) =>
+      _isHeadEpisode(request.recordKey, request.episodeNumber);
+
+  bool _isHeadEpisode(String recordKey, int episodeNumber) {
+    final record = _repository.getRecord(recordKey);
+    if (record == null) return false;
+    final statuses = record.episodes
+        .map((number, episode) => MapEntry(number, episode.status));
+    return headEpisodeNumber(statuses) == episodeNumber;
+  }
+
+  bool _isHeadWaiting(String recordKey, DateTime now) => _resolveQueue.any(
+        (request) =>
+            request.recordKey == recordKey &&
+            request.notBefore != null &&
+            request.notBefore!.isAfter(now) &&
+            _isHeadRequest(request),
+      );
+
+  /// 队列里有退避中的请求时，到点再处理一次队列。
+  void _scheduleResolveWakeup() {
+    _resolveWakeup?.cancel();
+    _resolveWakeup = null;
+    final now = DateTime.now();
+    DateTime? earliest;
+    for (final request in _resolveQueue) {
+      final readyAt = request.notBefore;
+      if (readyAt == null || !readyAt.isAfter(now)) continue;
+      if (earliest == null || readyAt.isBefore(earliest)) earliest = readyAt;
+    }
+    if (earliest == null) return;
+    _resolveWakeup = Timer(earliest.difference(now), _processResolveQueue);
+  }
+
+  /// 解析失败后记下重试状态，界面显示"已失败 N 次，自动重试中"。
+  Future<void> _markResolveRetry(_ResolveRequest request, int failures,
+      Duration delay, bool isHead) async {
+    KazumiLogger().w(
+        'DownloadController: resolve failed for episode ${request.episodeNumber} '
+        '($failures time(s)), retrying in ${delay.inSeconds}s'
+        '${isHead ? ' (head episode, keeping its slot)' : ''}');
+    final record = _repository.getRecord(request.recordKey);
+    final episode = record?.episodes[request.episodeNumber];
+    if (episode == null || episode.status != DownloadStatus.resolving) return;
+    episode.errorMessage = '已失败 $failures 次，自动重试中';
+    await _repository.updateEpisode(
+        request.recordKey, request.episodeNumber, episode);
+    _refreshRecord(request.recordKey);
+  }
+
+  bool _isStillResolving(_ResolveRequest request) =>
+      _repository
+          .getRecord(request.recordKey)
+          ?.episodes[request.episodeNumber]
+          ?.status ==
+      DownloadStatus.resolving;
 
   Future<void> _resolveAndEnqueue(
       _ResolveRequest request, VideoSourceResolverLease lease) async {
@@ -572,41 +642,69 @@ abstract class _DownloadController with Store {
           'DownloadController: resolving video URL for episode ${request.episodeNumber} from $fullUrl');
 
       String? m3u8Url;
-      try {
-        if (lease.isCancelled) {
-          throw const VideoSourceCancelledException();
-        }
-        final source = await lease.resolve(
-          fullUrl,
-          useLegacyParser: plugin.useLegacyParser,
-          timeout: const Duration(seconds: 30),
-        );
-        m3u8Url = source.url;
-      } on VideoSourceTimeoutException {
-        if (lease.isCancelled) {
+      var failures = request.failures;
+      while (true) {
+        var workerRetired = false;
+        try {
+          if (lease.isCancelled) {
+            throw const VideoSourceCancelledException();
+          }
+          final source = await lease.resolve(
+            fullUrl,
+            useLegacyParser: plugin.useLegacyParser,
+            timeout: const Duration(seconds: 30),
+          );
+          m3u8Url = source.url;
+        } on VideoSourceTimeoutException {
+          if (lease.isCancelled) {
+            wasCancelled = true;
+          } else {
+            KazumiLogger()
+                .w('DownloadController: WebView resolution timed out');
+          }
+        } on VideoSourceCancelledException {
           wasCancelled = true;
-        } else {
-          KazumiLogger().w('DownloadController: WebView resolution timed out');
+          KazumiLogger().i('DownloadController: WebView resolution cancelled');
+        } catch (e) {
+          if (lease.isCancelled) {
+            wasCancelled = true;
+          } else {
+            lease.retire();
+            workerRetired = true;
+            KazumiLogger()
+                .e('DownloadController: WebView resolution failed', error: e);
+          }
         }
-      } on VideoSourceCancelledException {
-        wasCancelled = true;
-        KazumiLogger().i('DownloadController: WebView resolution cancelled');
-      } catch (e) {
-        if (lease.isCancelled) {
-          wasCancelled = true;
-        } else {
-          lease.retire();
-          KazumiLogger()
-              .e('DownloadController: WebView resolution failed', error: e);
+
+        if (wasCancelled || lease.isCancelled) {
+          return;
         }
-      }
+        if (m3u8Url != null && m3u8Url.isNotEmpty) break;
 
-      if (wasCancelled || lease.isCancelled) {
-        return;
-      }
+        failures++;
+        final isHead = _isHeadRequest(request);
+        final delay =
+            _resolveRetryPolicies.delayAfter(failures, isHead: isHead);
+        if (delay == null) {
+          _failEpisode(
+            request.recordKey,
+            request.episodeNumber,
+            failures > 1 ? '解析视频源超时（已自动重试 ${failures - 1} 次）' : '解析视频源超时',
+          );
+          return;
+        }
+        await _markResolveRetry(request, failures, delay, isHead);
 
-      if (m3u8Url == null || m3u8Url.isEmpty) {
-        _failEpisode(request.recordKey, request.episodeNumber, '解析视频源超时');
+        if (isHead && !workerRetired) {
+          // 首集占着名额原地等待重试，不让给后面的集。
+          if (!await lease.holdFor(delay) || !_isStillResolving(request)) {
+            return;
+          }
+          continue;
+        }
+
+        // 其余集数（或 WebView 已损坏的首集）放回队列，到点再排。
+        _resolveQueue.add(request.retryAfter(failures, delay));
         return;
       }
 
@@ -622,6 +720,7 @@ abstract class _DownloadController with Store {
 
       freshEpisode.networkM3u8Url = m3u8Url;
       freshEpisode.status = DownloadStatus.downloading;
+      freshEpisode.errorMessage = '';
       await _repository.updateEpisode(
           request.recordKey, request.episodeNumber, freshEpisode);
       _refreshRecord(request.recordKey);
@@ -632,7 +731,11 @@ abstract class _DownloadController with Store {
       bool adBlockerEnabled =
           _repository.getForceAdBlocker() || plugin.adBlocker;
 
-      await _downloadManager.enqueue(DownloadRequest(
+      // 首集解析出来后走优先下载，不在同时下载集数的队列里排队。
+      final enqueue = _isHeadRequest(request)
+          ? _downloadManager.enqueuePriority
+          : _downloadManager.enqueue;
+      await enqueue(DownloadRequest(
         recordKey: request.recordKey,
         bangumiId: request.bangumiId,
         pluginName: request.pluginName,
@@ -845,7 +948,10 @@ abstract class _DownloadController with Store {
       bool adBlockerEnabled =
           _repository.getForceAdBlocker() || plugin.adBlocker;
 
-      await _downloadManager.enqueue(DownloadRequest(
+      final enqueue = _isHeadEpisode(recordKey, episodeNumber)
+          ? _downloadManager.enqueuePriority
+          : _downloadManager.enqueue;
+      await enqueue(DownloadRequest(
         recordKey: recordKey,
         bangumiId: bangumiId,
         pluginName: pluginName,
@@ -1034,13 +1140,31 @@ class _ResolveRequest {
   final int episodeNumber;
   final String episodePageUrl;
 
+  /// 已经失败的次数。
+  final int failures;
+
+  /// 退避截止时间，之前不开始解析；null 表示立即可开始。
+  final DateTime? notBefore;
+
   _ResolveRequest({
     required this.recordKey,
     required this.bangumiId,
     required this.pluginName,
     required this.episodeNumber,
     required this.episodePageUrl,
+    this.failures = 0,
+    this.notBefore,
   });
+
+  _ResolveRequest retryAfter(int failures, Duration delay) => _ResolveRequest(
+        recordKey: recordKey,
+        bangumiId: bangumiId,
+        pluginName: pluginName,
+        episodeNumber: episodeNumber,
+        episodePageUrl: episodePageUrl,
+        failures: failures,
+        notBefore: DateTime.now().add(delay),
+      );
 }
 
 class _DownloadStats {

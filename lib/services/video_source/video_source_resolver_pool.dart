@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:async/async.dart';
 import 'package:kazumi/services/video_source/video_source_service.dart';
 import 'package:kazumi/services/video_source/webview_video_source_service.dart';
 
@@ -114,6 +115,7 @@ class VideoSourceResolverLease {
   final _VideoSourceResolverWorker _worker;
   bool _isCancelled = false;
   bool _shouldRetire = false;
+  CancelableOperation<void>? _pendingWait;
 
   VideoSourceResolverLease._(this.key, this._worker);
 
@@ -137,9 +139,21 @@ class VideoSourceResolverLease {
     );
   }
 
+  /// 持有租约等待 [delay] 后再重试，期间名额不让给别的请求。
+  /// 租约被取消时立即返回 false。
+  Future<bool> holdFor(Duration delay) async {
+    if (_isCancelled) return false;
+    final wait = CancelableOperation<void>.fromFuture(Future.delayed(delay));
+    _pendingWait = wait;
+    await wait.valueOrCancellation();
+    if (identical(_pendingWait, wait)) _pendingWait = null;
+    return !_isCancelled;
+  }
+
   void cancel() {
     _isCancelled = true;
     _worker.cancel();
+    unawaited(_pendingWait?.cancel());
   }
 
   void retire() {
