@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:kazumi/modules/download/download_module.dart';
 import 'package:kazumi/request/clients/download_http_client.dart';
 import 'package:kazumi/request/core/network_exception.dart';
+import 'package:kazumi/services/download/low_speed_watchdog.dart';
 import 'package:kazumi/utils/m3u8_parser.dart';
 import 'package:kazumi/utils/m3u8_ad_filter.dart';
 import 'package:kazumi/utils/format.dart' as fmt;
@@ -133,6 +134,9 @@ class _SpeedTracker {
 }
 
 class DownloadManager implements IDownloadManager {
+  /// 单文件下载卡住或连接提前断开时，最多自动重连的次数。
+  static const _maxDirectReconnects = 20;
+
   DownloadManager() {
     _loadSettings();
   }
@@ -691,70 +695,115 @@ class DownloadManager implements IDownloadManager {
       episode.downloadedSegments = 0;
       _notifyProgress(task.recordKey, task.episodeNumber, episode);
 
-      final requestHeaders = Map<String, String>.from(httpHeaders);
-      bool useRange = existingBytes > 0;
-      if (useRange) {
-        requestHeaders['Range'] = 'bytes=$existingBytes-';
-      }
-
-      Response<ResponseBody> response;
-      try {
-        response = await _http.getStream(
-          videoUrl,
-          headers: requestHeaders,
-          receiveTimeout: const Duration(minutes: 30),
-          cancelToken: task.cancelToken,
-        );
-      } on NetworkException catch (e) {
-        if (e.statusCode == 416 && useRange) {
-          KazumiLogger().w(
-            'DownloadManager: 416 Range Not Satisfiable, deleting tmp file and retrying',
-          );
-          await tmpFile.delete();
-          existingBytes = 0;
-          requestHeaders.remove('Range');
-          response = await _http.getStream(
-            videoUrl,
-            headers: requestHeaders,
-            receiveTimeout: const Duration(minutes: 30),
-            cancelToken: task.cancelToken,
-          );
-        } else {
-          rethrow;
-        }
-      }
-
-      final contentRange = response.headers.value('content-range');
-      final contentLength = int.tryParse(
-              response.headers.value(Headers.contentLengthHeader) ?? '') ??
-          0;
-      int totalSize;
-      if (contentRange != null) {
-        final totalMatch = RegExp(r'/(\d+)').firstMatch(contentRange);
-        totalSize = totalMatch != null ? int.parse(totalMatch.group(1)!) : 0;
-      } else {
-        totalSize = existingBytes + contentLength;
-      }
-
-      final raf = await tmpFile.open(
-          mode: existingBytes > 0 ? FileMode.append : FileMode.write);
-      int received = existingBytes;
-
       _speedTrackers[key] = _SpeedTracker();
+      var received = existingBytes;
+      var totalSize = 0;
+      var reconnects = 0;
 
-      try {
-        await for (final chunk in response.data!.stream) {
+      // 单条连接卡住（跨境线路常见）时断开，用断点续传重新连接。
+      while (true) {
+        final attemptToken = CancelToken();
+        unawaited(task.cancelToken.whenCancel.then((_) {
+          if (!attemptToken.isCancelled) attemptToken.cancel('task cancelled');
+        }));
+        final watchdog = reconnects < _maxDirectReconnects
+            ? LowSpeedWatchdog(
+                onStall: () => attemptToken.cancel('download too slow'),
+              )
+            : null;
+        watchdog?.start();
+
+        try {
+          final requestHeaders = Map<String, String>.from(httpHeaders);
+          final useRange = received > 0;
+          if (useRange) {
+            requestHeaders['Range'] = 'bytes=$received-';
+          }
+
+          Response<ResponseBody> response;
+          try {
+            response = await _http.getStream(
+              videoUrl,
+              headers: requestHeaders,
+              receiveTimeout: const Duration(minutes: 30),
+              cancelToken: attemptToken,
+            );
+          } on NetworkException catch (e) {
+            if (e.statusCode == 416 && useRange) {
+              KazumiLogger().w(
+                'DownloadManager: 416 Range Not Satisfiable, deleting tmp file and retrying',
+              );
+              await tmpFile.delete();
+              received = 0;
+              continue;
+            }
+            rethrow;
+          }
+
+          // 服务器不支持断点续传时会返回完整文件，只能从头写。
+          final resumed = useRange && response.statusCode == 206;
+          if (!resumed) received = 0;
+
+          final contentRange = response.headers.value('content-range');
+          final contentLength = int.tryParse(
+                  response.headers.value(Headers.contentLengthHeader) ?? '') ??
+              0;
+          if (contentRange != null) {
+            final totalMatch = RegExp(r'/(\d+)').firstMatch(contentRange);
+            totalSize =
+                totalMatch != null ? int.parse(totalMatch.group(1)!) : 0;
+          } else {
+            totalSize = received + contentLength;
+          }
+
+          final raf = await tmpFile.open(
+              mode: resumed ? FileMode.append : FileMode.write);
+          try {
+            await for (final chunk in response.data!.stream) {
+              if (task.isPaused || task.cancelToken.isCancelled) break;
+              await raf.writeFrom(chunk);
+              received += chunk.length;
+              watchdog?.addBytes(chunk.length);
+              episode.totalBytes = received;
+              episode.progressPercent =
+                  totalSize > 0 ? received / totalSize : 0;
+              // Update speed tracker
+              _speedTrackers[key]?.update(received);
+              _notifyProgress(task.recordKey, task.episodeNumber, episode);
+            }
+          } finally {
+            await raf.close();
+          }
+
+          final stoppedByUser = task.isPaused || task.cancelToken.isCancelled;
+          // 连接被提前关闭、文件没收全时也重连，避免把残缺文件当成下载完成。
+          if (!stoppedByUser &&
+              totalSize > 0 &&
+              received < totalSize &&
+              reconnects < _maxDirectReconnects) {
+            reconnects++;
+            KazumiLogger().w(
+              'DownloadManager: episode ${task.episodeNumber} connection closed early '
+              '($received/$totalSize bytes), reconnecting ($reconnects/$_maxDirectReconnects)',
+            );
+            continue;
+          }
+          break;
+        } catch (e) {
           if (task.isPaused || task.cancelToken.isCancelled) break;
-          await raf.writeFrom(chunk);
-          received += chunk.length;
-          episode.totalBytes = received;
-          episode.progressPercent = totalSize > 0 ? received / totalSize : 0;
-          // Update speed tracker
-          _speedTrackers[key]?.update(received);
-          _notifyProgress(task.recordKey, task.episodeNumber, episode);
+          if (watchdog?.hasFired ?? false) {
+            reconnects++;
+            received = await tmpFile.exists() ? await tmpFile.length() : 0;
+            KazumiLogger().w(
+              'DownloadManager: episode ${task.episodeNumber} download too slow, '
+              'reconnecting at $received bytes ($reconnects/$_maxDirectReconnects)',
+            );
+            continue;
+          }
+          rethrow;
+        } finally {
+          watchdog?.stop();
         }
-      } finally {
-        await raf.close();
       }
 
       if (task.isPaused || task.cancelToken.isCancelled) {
